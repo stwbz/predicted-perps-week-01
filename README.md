@@ -20,8 +20,8 @@ CT_API_KEY=<your predicted.gg api key> RACE_COMMIT8=<first 8 hex of the submitte
 
 - Traded symbols are only BTC-PERP.HYPERLIQUID, ETH-PERP.HYPERLIQUID and SOL-PERP.HYPERLIQUID.
 - The signal compares a 4-sample moving average with a 12-sample one over 60-second Hyperliquid mids: long above +0.2%, short below -0.2%, flat in between.
-- Long-trend filter: a position is only taken in the long trend's direction. Long also needs the 12-sample average more than 0.2% above the 24-sample average; short needs it more than 0.2% below. A signal against the long trend targets flat. No signal exists until 24 samples are gathered.
-- Position size is capped at 5% of equity per symbol (MAX_POSITION_FRAC default 0.05, identical in the Python and Node bots).
+- No long-trend gate since v11: the earlier MA12/MA24 filter kept the book flat through most moves, so entries need only the MA4/MA12 signal itself, after 12 samples.
+- Position size is capped at 15% of equity per symbol (MAX_POSITION_FRAC default 0.15, identical in the Python and Node bots), bounded by the per-position exits and the equity floor below.
 - Per-position exits from the entry price recorded when the bot opened or added: take profit at +1.0% in the position's favour, stop loss at -0.5% against it; either forces that symbol flat. A position found open after a restart uses the first price seen as its reference.
 - Below 99,500 equity every target goes flat, a stop of roughly -0.5% from the 100,000 start.
 - Race orders carry the tag `mf1.<commit8>.<n>`, and PREDICTED.json in the repository root binds the agent through its signed receipt.

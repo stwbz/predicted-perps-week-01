@@ -35,3 +35,12 @@
 - Target untung/stop rugi per posisi eksplisit di kode: TAKE_PROFIT_FRAC 0,01 (+1,0% dari harga masuk tercatat), STOP_LOSS_FRAC 0,005 (-0,5%); tercapai salah satu, simbol itu dipaksa flat melewati deadband. Posisi warisan restart memakai harga pertama terlihat sebagai referensi.
 - Lantai equity 99.500 flat tetap (konstanta EQUITY_FLOOR, sama Python+Node).
 - README/Strategy diperbarui sesuai parameter di atas.
+
+## v11 aggressive — 2026-12-27
+- Cap posisi 5% -> 15% equity/simbol kedua jalur Python+Node. Saringan MA12/MA24 dilepas: sinyal cukup MA4/MA12 simetris 0,2% sesudah 12 sampel, karena gate tren panjang bikin buku flat di kebanyakan gerak. TP +1,0% SL -0,5% per posisi dan lantai equity 99.500 tetap.
+
+## v12 docs authored — 2026-12-27
+- README Strategy dan docstring kedua bot ditulis ulang di sesi pembangun supaya cocok v11: cap 15%, tanpa gate MA12/MA24, TP +1,0% SL -0,5%, lantai 99.500. Parameter tidak berubah dari v11.
+
+## v13 price path — 2026-12-27
+- Jalur harga Hyperliquid allMids payload besar diganti l2Book per koin payload kecil, tanpa gzip, retry-backoff 429, koin gagal dilewati sendiri, kedua jalur Python+Node. Parameter strategi v11/v12 tidak berubah.
