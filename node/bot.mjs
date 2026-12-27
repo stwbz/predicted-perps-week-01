@@ -1,6 +1,8 @@
-// Live crypto perps trading bot starter for predicted-perps-week-01 (Node 22+, stdlib only).
-// Runs on your own machine/server during the seven-day race window, tagging every order
-// with client_order_id "mf1.<commit8>.<n>" for repo-to-tape attribution.
+// Aggressive symmetric momentum perps bot for predicted-perps-week-01 (Node 22+, stdlib only).
+// Runs on your own machine during the seven-day race, tagging every race order
+// mf1.<commit8>.<n>: MA4/MA12 signal at 0.2% either way, 15% of equity per
+// symbol, take profit +1.0% and stop loss -0.5% per position, flat below
+// 99,500 equity. The Python bot in python/main.py mirrors these defaults.
 //
 // Uses real predicted.gg OpenAPI endpoints only: GET /v1/account, GET /v1/positions,
 // and POST /v1/orders (with required asset_class="crypto" and time_in_force="gtc").
@@ -17,7 +19,7 @@
 //   REFERENCE_PRICES                 JSON map or "SYM=PRICE,..." caller-supplied prices
 //   REFERENCE_PRICE                  Single-symbol fallback reference price
 //   POLL_INTERVAL_SEC                Seconds between strategy ticks (default "60": 12 prices take 11 minutes)
-//   MAX_POSITION_FRAC                Max equity fraction per symbol (default "0.05": 5% of equity per symbol)
+//   MAX_POSITION_FRAC                Max equity fraction per symbol (default "0.15": 15% of equity per symbol)
 //   ONCE                             Set to "1" to run a single evaluation cycle and exit
 
 import { resolve } from 'node:path';
@@ -45,7 +47,7 @@ const STOP_LOSS_FRAC = 0.005;
 // Equity floor: below 99,500 every target goes flat (about -0.5% from 100,000).
 const EQUITY_FLOOR = 99500;
 // Default position cap: 5% of equity per symbol.
-const DEFAULT_MAX_POSITION_FRAC = 0.05;
+const DEFAULT_MAX_POSITION_FRAC = 0.15;
 
 function requiredEnv(names) {
   for (const name of names) {
@@ -75,13 +77,20 @@ async function apiJson(baseUrl, apiKey, path, init = {}) {
 }
 
 async function fetchJson(url, init = {}) {
-  const res = await fetch(url, {
-    ...init,
-    headers: { accept: 'application/json', 'content-type': 'application/json' },
-    signal: AbortSignal.timeout(15_000),
-  });
-  if (!res.ok) throw new Error(`HTTP ${res.status} from ${new URL(url).host}`);
-  return res.json();
+  // Small payloads, no gzip; 429 from the public price source backs off.
+  let last;
+  for (let attempt = 0; attempt < 5; attempt++) {
+    const res = await fetch(url, {
+      ...init,
+      headers: { accept: 'application/json', 'content-type': 'application/json' },
+      signal: AbortSignal.timeout(15_000),
+    });
+    if (res.ok) return res.json();
+    last = new Error(`HTTP ${res.status} from ${new URL(url).host}`);
+    if (res.status !== 429) throw last;
+    await new Promise((r) => setTimeout(r, 2000 * (attempt + 1)));
+  }
+  throw last;
 }
 
 function parseReferencePrices() {
@@ -114,15 +123,19 @@ async function ownPrice(state, symbol) {
   return state.referencePrices.get(symbol) ?? state.referencePrice;
 }
 
-/** The public price source: Hyperliquid's mid of every perpetual, in one call. BTC-PERP.HYPERLIQUID is its coin BTC. */
+/** Public prices from Hyperliquid l2Book, one small payload per coin; a coin that fails alone is skipped. */
 async function fetchPublicPrices(symbols) {
-  const mids = await fetchJson('https://api.hyperliquid.xyz/info', { method: 'POST', body: JSON.stringify({ type: 'allMids' }) });
   const prices = new Map();
   for (const symbol of symbols) {
     const coin = symbol.match(/^(.+)-PERP\.HYPERLIQUID$/)?.[1];
-    const mid = Number(mids[coin]);
-    if (Number.isFinite(mid) && mid > 0) prices.set(symbol, mid);
+    if (!coin) continue;
+    try {
+      const book = await fetchJson('https://api.hyperliquid.xyz/info', { method: 'POST', body: JSON.stringify({ type: 'l2Book', coin }) });
+      const mid = (Number(book.levels[0][0].px) + Number(book.levels[1][0].px)) / 2;
+      if (Number.isFinite(mid) && mid > 0) prices.set(symbol, mid);
+    } catch { /* skip only this coin */ }
   }
+  if (prices.size === 0) throw new Error('no Hyperliquid l2Book prices');
   return prices;
 }
 
@@ -133,17 +146,15 @@ async function fetchPublicPrices(symbols) {
  * the long trend's direction.
  */
 function computeSignal(closes) {
-  if (closes.length < LONG_TREND_SLOW) return null;
+  // v11: MA12/MA24 long-trend gate dropped; MA4/MA12 0.2% symmetric only.
+  if (closes.length < 12) return null;
   const mean = (xs) => xs.reduce((a, b) => a + b, 0) / xs.length;
   const fast = mean(closes.slice(-4));
   const slow = mean(closes.slice(-12));
-  const longFast = mean(closes.slice(-LONG_TREND_FAST));
-  const longSlow = mean(closes.slice(-LONG_TREND_SLOW));
-  if (slow <= 0 || longSlow <= 0) return 0;
+  if (slow <= 0) return 0;
   const diff = (fast - slow) / slow;
-  const longDiff = (longFast - longSlow) / longSlow;
-  if (diff > SIGNAL_THRESHOLD && longDiff > LONG_TREND_THRESHOLD) return 1;
-  if (diff < -SIGNAL_THRESHOLD && longDiff < -LONG_TREND_THRESHOLD) return -1;
+  if (diff > SIGNAL_THRESHOLD) return 1;
+  if (diff < -SIGNAL_THRESHOLD) return -1;
   return 0;
 }
 
