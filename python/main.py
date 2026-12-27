@@ -1,7 +1,9 @@
-"""Live crypto perps trading bot starter for predicted-perps-week-01 (Python 3.13, stdlib only).
+"""Aggressive symmetric momentum perps bot for predicted-perps-week-01 (Python 3.13, stdlib only).
 
-Runs on your own infrastructure during the seven-day race window, tagging every order
-with client_order_id "mf1.<commit8>.<n>" for repo-to-tape attribution.
+Runs on your own machine during the seven-day race, tagging every race order
+mf1.<commit8>.<n>: MA4/MA12 signal at 0.2% either way, 15% of equity per
+symbol, take profit +1.0% and stop loss -0.5% per position, flat below
+99,500 equity. The Node bot in node/bot.mjs mirrors these defaults exactly.
 
 Uses real predicted.gg OpenAPI endpoints only: GET /v1/account, GET /v1/positions,
 and POST /v1/orders (with required asset_class="crypto" and time_in_force="gtc").
@@ -18,7 +20,7 @@ Optional environment variables:
   REFERENCE_PRICES                 JSON map or "SYM=PRICE,..." caller-supplied prices
   REFERENCE_PRICE                  Single-symbol fallback reference price
   POLL_INTERVAL_SEC                Seconds between strategy ticks (default "60": 12 prices take 11 minutes)
-  MAX_POSITION_FRAC                Max equity fraction per symbol (default "0.05": 5% of equity per symbol)
+  MAX_POSITION_FRAC                Max equity fraction per symbol (default "0.15": 15% of equity per symbol)
   ONCE                             Set to "1" to run one cycle and exit
 """
 
@@ -63,7 +65,7 @@ STOP_LOSS_FRAC = 0.005
 # Equity floor: below 99,500 every target goes flat (about -0.5% from 100,000).
 EQUITY_FLOOR = 99500.0
 # Default position cap: 5% of equity per symbol.
-DEFAULT_MAX_POSITION_FRAC = 0.05
+DEFAULT_MAX_POSITION_FRAC = 0.15
 
 
 def required_env(*names: str) -> str:
@@ -106,14 +108,20 @@ def _read_json(resp):
 
 
 def _urlopen_json(req, timeout, retries=5):
-    # Egress proxy kadang memotong respons chunked (IncompleteRead); retry terbatas.
+    # Egress proxy kadang memotong respons chunked (IncompleteRead) dan sumber
+    # harga publik kadang 429; retry terbatas dengan backoff. POST order
+    # retries=1 jadi tidak pernah di-retry.
     last = None
     for attempt in range(retries):
         try:
             with urlopen(req, timeout=timeout) as resp:
                 return _read_json(resp)
-        except HTTPError:
-            raise
+        except HTTPError as exc:
+            if exc.code != 429 or attempt == retries - 1:
+                raise
+            last = exc
+            import time as _time
+            _time.sleep(2 * (attempt + 1))
         except Exception as exc:  # IncompleteRead/URLError sesaat
             last = exc
             import time as _time
@@ -123,7 +131,9 @@ def _urlopen_json(req, timeout, retries=5):
 
 def fetch_json(url: str, payload: Any = None) -> Any:
     data = None if payload is None else json.dumps(payload).encode("utf-8")
-    headers = {"Accept": "application/json", "Accept-Encoding": "gzip", "Content-Type": "application/json", "User-Agent": USER_AGENT}
+    # No gzip: small payloads only, and compressed chunked replies were the
+    # ones the egress proxy kept truncating.
+    headers = {"Accept": "application/json", "Content-Type": "application/json", "User-Agent": USER_AGENT}
     return _urlopen_json(Request(url, data=data, headers=headers), timeout=15)
 
 
@@ -151,26 +161,23 @@ def parse_reference_prices() -> dict[str, float]:
 
 
 def compute_signal(closes: list[float]) -> int | None:
-    """MA4/MA12 momentum, gated by the long trend (MA12 vs MA24).
+    """MA4/MA12 momentum with a symmetric 0.2% threshold, no long-trend gate.
 
-    Returns None until 24 samples exist. A long signal (+1) needs MA4 more
-    than 0.2% above MA12 AND MA12 more than 0.2% above MA24; a short signal
-    (-1) needs both mirrored. Anything else is flat (0): positions are only
-    taken in the long trend's direction.
+    v11 dropped the MA12/MA24 filter: it kept the book flat through most
+    moves, so entries now need only MA4 more than 0.2% from MA12, long above
+    and short below, after 12 samples. Risk is bounded instead by the 15%
+    per-symbol cap, per-position TP +1.0% / SL -0.5%, and the equity floor.
     """
-    if len(closes) < LONG_TREND_SLOW:
+    if len(closes) < 12:
         return None
     fast = sum(closes[-4:]) / 4.0
     slow = sum(closes[-12:]) / 12.0
-    long_fast = sum(closes[-LONG_TREND_FAST:]) / LONG_TREND_FAST
-    long_slow = sum(closes[-LONG_TREND_SLOW:]) / LONG_TREND_SLOW
-    if slow <= 0.0 or long_slow <= 0.0:
+    if slow <= 0.0:
         return 0
     diff = (fast - slow) / slow
-    long_diff = (long_fast - long_slow) / long_slow
-    if diff > SIGNAL_THRESHOLD and long_diff > LONG_TREND_THRESHOLD:
+    if diff > SIGNAL_THRESHOLD:
         return 1
-    if diff < -SIGNAL_THRESHOLD and long_diff < -LONG_TREND_THRESHOLD:
+    if diff < -SIGNAL_THRESHOLD:
         return -1
     return 0
 
@@ -229,16 +236,27 @@ def own_price(state: BotState, symbol: str) -> float | None:
 
 
 def fetch_public_prices(symbols: list[str]) -> dict[str, float]:
-    """The public price source: Hyperliquid's mid of every perpetual, in one call. BTC-PERP.HYPERLIQUID is its coin BTC."""
-    mids = fetch_json("https://api.hyperliquid.xyz/info", {"type": "allMids"})
+    """Public prices from Hyperliquid's l2Book, one small payload per coin.
+
+    allMids returned every perpetual at once and kept hitting 429/truncation;
+    BTC-PERP.HYPERLIQUID is its coin BTC, priced at the best bid/ask middle.
+    A coin that fails on its own is skipped, the rest still price.
+    """
     prices: dict[str, float] = {}
     for symbol in symbols:
         coin, _, venue = symbol.partition("-PERP.")
-        if venue != "HYPERLIQUID" or coin not in mids:
+        if venue != "HYPERLIQUID" or not coin:
             continue
-        mid = float(mids[coin])
+        try:
+            book = fetch_json("https://api.hyperliquid.xyz/info", {"type": "l2Book", "coin": coin})
+            bids, asks = book["levels"][0], book["levels"][1]
+            mid = (float(bids[0]["px"]) + float(asks[0]["px"])) / 2.0
+        except Exception:
+            continue
         if math.isfinite(mid) and mid > 0.0:
             prices[symbol] = mid
+    if not prices:
+        raise RuntimeError("no Hyperliquid l2Book prices")
     return prices
 
 
