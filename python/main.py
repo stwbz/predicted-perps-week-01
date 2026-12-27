@@ -18,7 +18,7 @@ Optional environment variables:
   REFERENCE_PRICES                 JSON map or "SYM=PRICE,..." caller-supplied prices
   REFERENCE_PRICE                  Single-symbol fallback reference price
   POLL_INTERVAL_SEC                Seconds between strategy ticks (default "60": 12 prices take 11 minutes)
-  MAX_POSITION_FRAC                Max equity fraction per symbol (default "0.02", tuned for MPPM gamma=10)
+  MAX_POSITION_FRAC                Max equity fraction per symbol (default "0.05": 5% of equity per symbol)
   ONCE                             Set to "1" to run one cycle and exit
 """
 
@@ -50,6 +50,20 @@ UNIT_MULTIPLIER = 1
 QTY_DECIMALS = 2
 # How far the fast average must sit from the slow one, as a fraction, before the bot acts.
 SIGNAL_THRESHOLD = 0.002
+# Long-trend filter: the 12-sample average must sit at least this far (0.2%) from
+# the 24-sample average in the signal's direction, else the target is flat.
+LONG_TREND_THRESHOLD = 0.002
+LONG_TREND_FAST = 12
+LONG_TREND_SLOW = 24
+# Per-position exits, measured from the entry price the bot recorded when it
+# opened or added to the position: take profit at +1.0% in the position's
+# favour, stop loss at -0.5% against it. Either one forces that symbol flat.
+TAKE_PROFIT_FRAC = 0.01
+STOP_LOSS_FRAC = 0.005
+# Equity floor: below 99,500 every target goes flat (about -0.5% from 100,000).
+EQUITY_FLOOR = 99500.0
+# Default position cap: 5% of equity per symbol.
+DEFAULT_MAX_POSITION_FRAC = 0.05
 
 
 def required_env(*names: str) -> str:
@@ -137,18 +151,38 @@ def parse_reference_prices() -> dict[str, float]:
 
 
 def compute_signal(closes: list[float]) -> int | None:
-    if len(closes) < 12:
+    """MA4/MA12 momentum, gated by the long trend (MA12 vs MA24).
+
+    Returns None until 24 samples exist. A long signal (+1) needs MA4 more
+    than 0.2% above MA12 AND MA12 more than 0.2% above MA24; a short signal
+    (-1) needs both mirrored. Anything else is flat (0): positions are only
+    taken in the long trend's direction.
+    """
+    if len(closes) < LONG_TREND_SLOW:
         return None
     fast = sum(closes[-4:]) / 4.0
     slow = sum(closes[-12:]) / 12.0
-    if slow <= 0.0:
+    long_fast = sum(closes[-LONG_TREND_FAST:]) / LONG_TREND_FAST
+    long_slow = sum(closes[-LONG_TREND_SLOW:]) / LONG_TREND_SLOW
+    if slow <= 0.0 or long_slow <= 0.0:
         return 0
     diff = (fast - slow) / slow
-    if diff > SIGNAL_THRESHOLD:
+    long_diff = (long_fast - long_slow) / long_slow
+    if diff > SIGNAL_THRESHOLD and long_diff > LONG_TREND_THRESHOLD:
         return 1
-    if diff < -SIGNAL_THRESHOLD:
+    if diff < -SIGNAL_THRESHOLD and long_diff < -LONG_TREND_THRESHOLD:
         return -1
     return 0
+
+
+def exit_triggered(qty: float, entry_price: float | None, price: float) -> bool:
+    """True when an open position hits its take-profit (+1.0%) or stop-loss (-0.5%)."""
+    if qty == 0.0 or not entry_price or entry_price <= 0.0 or price <= 0.0:
+        return False
+    move = (price - entry_price) / entry_price
+    if qty > 0.0:
+        return move >= TAKE_PROFIT_FRAC or move <= -STOP_LOSS_FRAC
+    return move <= -TAKE_PROFIT_FRAC or move >= STOP_LOSS_FRAC
 
 
 def floor_qty(qty: float) -> str:
@@ -177,6 +211,8 @@ class BotState:
     seq: int = 0
     history: dict[str, deque[float]] = field(default_factory=dict)
     priced_at: dict[str, float] = field(default_factory=dict)
+    # Entry price recorded when this bot opened/added; TP/SL measure from it.
+    entry_prices: dict[str, float] = field(default_factory=dict)
     poll_sec: int = 60
 
 
@@ -244,15 +280,22 @@ def run_step(state: BotState) -> None:
             print(f"[{ts}] {symbol} skipped this cycle: {why}", file=sys.stderr)
             continue
 
-        buf = state.history.setdefault(symbol, deque(maxlen=32))
+        buf = state.history.setdefault(symbol, deque(maxlen=64))
         # After three missed cycles the earlier prices are stale: the 12 are gathered again.
         if time.time() - state.priced_at.get(symbol, 0.0) > 4 * state.poll_sec:
             buf.clear()
         state.priced_at[symbol] = time.time()
         buf.append(price)
         signal = compute_signal(list(buf))
-        if equity < 99500.0:
-            signal = 0  # stop rugi: di bawah lantai 99.500, hanya tutup posisi
+        if equity < EQUITY_FLOOR:
+            signal = 0  # di bawah lantai 99.500: semua target flat
+        # A position this bot did not open (e.g. after a restart) gets the
+        # first price seen as its reference, so TP/SL still bound it.
+        if pos.qty != 0.0 and symbol not in state.entry_prices:
+            state.entry_prices[symbol] = price
+        force_flat = exit_triggered(pos.qty, state.entry_prices.get(symbol), price)
+        if force_flat:
+            signal = 0  # target untung +1,0% / stop rugi -0,5% tercapai: tutup
         if signal is None:
             continue  # Just started: hold what is open until there is a signal.
 
@@ -260,7 +303,7 @@ def run_step(state: BotState) -> None:
         current_value = pos.qty * unit_value
         target_notional = equity * state.max_pos_frac * signal  # long/short simetris, 0 = flat
         delta_notional = target_notional - current_value
-        if abs(delta_notional) < equity * 0.01:
+        if abs(delta_notional) < equity * 0.01 and not force_flat:
             continue
 
         state.seq += 1
@@ -302,6 +345,10 @@ def run_step(state: BotState) -> None:
             ts = datetime.now(timezone.utc).isoformat()
             print(f"[{ts}] {symbol} order refused: {exc}", file=sys.stderr)
             continue
+        if target_notional == 0.0:
+            state.entry_prices.pop(symbol, None)
+        elif (pos.qty == 0.0) or (pos.qty * target_notional > 0.0 and abs(target_notional) > abs(current_value)):
+            state.entry_prices[symbol] = price  # opened or added: TP/SL from here
         accepted_order = accepted.get("order") if isinstance(accepted.get("order"), dict) else {}
         accepted_receipt = accepted.get("receipt") if isinstance(accepted.get("receipt"), dict) else {}
         order_status = accepted_order.get("status", "accepted")
@@ -321,7 +368,7 @@ def main() -> int:
         raise RuntimeError("RACE_COMMIT8 must be exactly 8 hex characters from your submitted commit SHA")
     symbols = [s.strip() for s in os.environ.get("TRADE_SYMBOLS", "BTC-PERP.HYPERLIQUID,ETH-PERP.HYPERLIQUID,SOL-PERP.HYPERLIQUID").split(",") if s.strip()]
     poll_sec = max(10, int(os.environ.get("POLL_INTERVAL_SEC", "60")))
-    max_pos_frac = min(0.25, max(0.01, float(os.environ.get("MAX_POSITION_FRAC", "0.02"))))
+    max_pos_frac = min(0.25, max(0.01, float(os.environ.get("MAX_POSITION_FRAC", str(DEFAULT_MAX_POSITION_FRAC)))))
     price_feed_url = os.environ.get("PRICE_FEED_URL", "").strip()
     reference_prices = parse_reference_prices()
     ref_single_raw = os.environ.get("REFERENCE_PRICE", "").strip()
