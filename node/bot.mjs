@@ -17,7 +17,7 @@
 //   REFERENCE_PRICES                 JSON map or "SYM=PRICE,..." caller-supplied prices
 //   REFERENCE_PRICE                  Single-symbol fallback reference price
 //   POLL_INTERVAL_SEC                Seconds between strategy ticks (default "60": 12 prices take 11 minutes)
-//   MAX_POSITION_FRAC                Max equity fraction per symbol (default "0.02", tuned for MPPM gamma=10)
+//   MAX_POSITION_FRAC                Max equity fraction per symbol (default "0.05": 5% of equity per symbol)
 //   ONCE                             Set to "1" to run a single evaluation cycle and exit
 
 import { resolve } from 'node:path';
@@ -32,6 +32,20 @@ const UNIT_MULTIPLIER = 1;
 const QTY_DECIMALS = 2;
 // How far the fast average must sit from the slow one, as a fraction, before the bot acts.
 const SIGNAL_THRESHOLD = 0.002;
+// Long-trend filter: the 12-sample average must sit at least this far (0.2%) from
+// the 24-sample average in the signal's direction, else the target is flat.
+const LONG_TREND_THRESHOLD = 0.002;
+const LONG_TREND_FAST = 12;
+const LONG_TREND_SLOW = 24;
+// Per-position exits, measured from the entry price the bot recorded when it
+// opened or added to the position: take profit at +1.0% in the position's
+// favour, stop loss at -0.5% against it. Either one forces that symbol flat.
+const TAKE_PROFIT_FRAC = 0.01;
+const STOP_LOSS_FRAC = 0.005;
+// Equity floor: below 99,500 every target goes flat (about -0.5% from 100,000).
+const EQUITY_FLOOR = 99500;
+// Default position cap: 5% of equity per symbol.
+const DEFAULT_MAX_POSITION_FRAC = 0.05;
 
 function requiredEnv(names) {
   for (const name of names) {
@@ -112,16 +126,33 @@ async function fetchPublicPrices(symbols) {
   return prices;
 }
 
-/** Simple short-vs-long moving-average momentum signal with conservative risk sizing for MPPM(gamma=10); null until it has 12 prices. */
+/**
+ * MA4/MA12 momentum gated by the long trend (MA12 vs MA24); null until 24 prices.
+ * Long (+1) needs MA4 >0.2% above MA12 AND MA12 >0.2% above MA24; short (-1)
+ * needs both mirrored. Anything else is flat (0): positions are only taken in
+ * the long trend's direction.
+ */
 function computeSignal(closes) {
-  if (closes.length < 12) return null;
+  if (closes.length < LONG_TREND_SLOW) return null;
   const mean = (xs) => xs.reduce((a, b) => a + b, 0) / xs.length;
   const fast = mean(closes.slice(-4));
   const slow = mean(closes.slice(-12));
+  const longFast = mean(closes.slice(-LONG_TREND_FAST));
+  const longSlow = mean(closes.slice(-LONG_TREND_SLOW));
+  if (slow <= 0 || longSlow <= 0) return 0;
   const diff = (fast - slow) / slow;
-  if (diff > SIGNAL_THRESHOLD) return 1;
-  if (diff < -SIGNAL_THRESHOLD) return -1;
+  const longDiff = (longFast - longSlow) / longSlow;
+  if (diff > SIGNAL_THRESHOLD && longDiff > LONG_TREND_THRESHOLD) return 1;
+  if (diff < -SIGNAL_THRESHOLD && longDiff < -LONG_TREND_THRESHOLD) return -1;
   return 0;
+}
+
+/** True when an open position hits its take-profit (+1.0%) or stop-loss (-0.5%). */
+function exitTriggered(qty, entryPrice, price) {
+  if (!qty || !entryPrice || entryPrice <= 0 || price <= 0) return false;
+  const move = (price - entryPrice) / entryPrice;
+  if (qty > 0) return move >= TAKE_PROFIT_FRAC || move <= -STOP_LOSS_FRAC;
+  return move <= -TAKE_PROFIT_FRAC || move >= STOP_LOSS_FRAC;
 }
 
 /** A quantity rounded down to QTY_DECIMALS, as the decimal string an order takes. */
@@ -178,17 +209,22 @@ async function step(state) {
     const last = state.history.get(symbol);
     const hist = last && Date.now() - last.at <= 4 * state.pollSec * 1000 ? last.prices : [];
     hist.push(price);
-    if (hist.length > 32) hist.shift();
+    if (hist.length > 64) hist.shift();
     state.history.set(symbol, { at: Date.now(), prices: hist });
 
     let signal = computeSignal(hist);
-    if (equity < 99500) signal = 0; // stop rugi -0,5%: lantai 99.500 memaksa flat
+    if (equity < EQUITY_FLOOR) signal = 0; // di bawah lantai 99.500: semua target flat
+    // A position this bot did not open (e.g. after a restart) gets the first
+    // price seen as its reference, so TP/SL still bound it.
+    if (pos.qty !== 0 && !state.entryPrices.has(symbol)) state.entryPrices.set(symbol, price);
+    const forceFlat = exitTriggered(pos.qty, state.entryPrices.get(symbol), price);
+    if (forceFlat) signal = 0; // target untung +1,0% / stop rugi -0,5% tercapai: tutup
     if (signal === null) continue; // Just started: hold what is open until there is a signal.
     const unitValue = price * UNIT_MULTIPLIER;
     const currentValue = pos.qty * unitValue;
     const targetNotional = equity * state.maxPosFrac * signal; // long/short simetris, 0 = flat
     const deltaNotional = targetNotional - currentValue;
-    if (Math.abs(deltaNotional) < equity * 0.01) continue;
+    if (Math.abs(deltaNotional) < equity * 0.01 && !forceFlat) continue;
 
     state.seq += 1;
     const clientOrderId = `mf1.${state.commit8}.${state.seq}`;
@@ -228,6 +264,10 @@ async function step(state) {
       console.error(`[${new Date().toISOString()}] ${symbol} order refused: ${err.message}`);
       continue;
     }
+    if (targetNotional === 0) state.entryPrices.delete(symbol);
+    else if (pos.qty === 0 || (pos.qty * targetNotional > 0 && Math.abs(targetNotional) > Math.abs(currentValue))) {
+      state.entryPrices.set(symbol, price); // opened or added: TP/SL from here
+    }
     const orderStatus = accepted.order?.status ?? 'accepted';
     const orderId = accepted.receipt?.order_id ?? accepted.order?.id ?? '';
     const sizeDesc = orderRequest.notional ? `$${orderRequest.notional}` : orderRequest.qty;
@@ -247,7 +287,7 @@ async function main() {
     .map((s) => s.trim())
     .filter(Boolean);
   const pollSec = Math.max(10, Number(process.env.POLL_INTERVAL_SEC) || 60);
-  const maxPosFrac = Math.min(0.25, Math.max(0.01, Number(process.env.MAX_POSITION_FRAC ?? '0.02')));
+  const maxPosFrac = Math.min(0.25, Math.max(0.01, Number(process.env.MAX_POSITION_FRAC ?? String(DEFAULT_MAX_POSITION_FRAC))));
   const priceFeedUrl = process.env.PRICE_FEED_URL?.trim() || '';
   const referencePrices = parseReferencePrices();
   const refSingle = Number(process.env.REFERENCE_PRICE ?? '');
@@ -270,6 +310,8 @@ async function main() {
     // Starts at the clock, so a restarted bot never reuses a client_order_id (predicted.gg refuses a reused one).
     seq: Math.floor(Date.now() / 1000),
     history: new Map(),
+    // Entry price recorded when this bot opened/added; TP/SL measure from it.
+    entryPrices: new Map(),
   };
   console.log(`Starting predicted-perps-week-01 bot (asset_class=${ASSET_CLASS}, tif=${TIME_IN_FORCE}, symbols=${symbols.join(',')}, commit8=${commit8}, maxPosFrac=${maxPosFrac})`);
 
