@@ -28,3 +28,10 @@
 
 ## v9 entrypoint code authored — 2026-12-27
 - Root main.py rewritten in the build session with its own receipt_paths() helper; kit check v8 still counted zero authored entrypoint lines because only the docstring had changed.
+
+## v10 posisi 5% + saringan tren panjang + TP/SL — 2026-12-27
+- Keputusan CEO 27 Des 2026 10:09 WIB via Kenn: MAX_POSITION_FRAC 0,05 (5% equity/simbol) di Python DAN Node, sama persis (default kode, bukan hanya env).
+- Saringan tren panjang: sinyal MA4/MA12 ambang 0,2% hanya diambil searah tren panjang MA12 vs MA24 ambang 0,2%; sinyal berlawanan tren panjang target flat; sinyal baru ada sesudah 24 sampel (history 64).
+- Target untung/stop rugi per posisi eksplisit di kode: TAKE_PROFIT_FRAC 0,01 (+1,0% dari harga masuk tercatat), STOP_LOSS_FRAC 0,005 (-0,5%); tercapai salah satu, simbol itu dipaksa flat melewati deadband. Posisi warisan restart memakai harga pertama terlihat sebagai referensi.
+- Lantai equity 99.500 flat tetap (konstanta EQUITY_FLOOR, sama Python+Node).
+- README/Strategy diperbarui sesuai parameter di atas.
