@@ -44,3 +44,11 @@
 
 ## v13 price path — 2026-12-27
 - Jalur harga Hyperliquid allMids payload besar diganti l2Book per koin payload kecil, tanpa gzip, retry-backoff 429, koin gagal dilewati sendiri, kedua jalur Python+Node. Parameter strategi v11/v12 tidak berubah.
+
+## v14 patch anti-churn — 2026-12-28
+- Sesudah audit posisi minus 28 Des 2026 (equity 99.574,06, fees 406,43 = 95% kerugian, flip menit-an): cap posisi 15% -> 5% equity/simbol Python+Node sama persis.
+- Gate tren MA12/MA24 ambang 0,2% searah dikembalikan (pilihan atas menaikkan ambang sinyal 0,4-0,5%: audit menunjukkan flip melawan tren, gate memblokir itu langsung tanpa mengorbankan sensitivitas masuk 0,2%); sinyal sesudah 24 sampel.
+- Cooldown flip/entry 45 menit per simbol sesudah order apa pun (exit TP/SL/lantai dikecualikan); hysteresis: membalik posisi terbuka butuh diff MA berlawanan >0,4%, lebih lebar dari ambang masuk 0,2%.
+- Feed harga: bacaan l2Book antre satu koin (jeda 350 ms), 429/truncation backoff terbatas menghormati Retry-After, order placement tidak pernah di-retry. Feed gagal/sebagian membekukan entry baru; tick gagal tidak mereset buffer MA (buffer hanya bertambah tick sukses).
+- Rekonsiliasi fees 0,51: jumlah fees per order dari API sama persis fees_total akun (cek 28 Des 2026: 419,78536448998227 vs 419,78536448998226355, selisih <1e-12); selisih 0,51 di audit adalah beda waktu snapshot account vs orders saat order in-flight, bukan fee hilang. Order rejected/bind fees 0.
+- TP +1,0% / SL -0,5% / lantai equity 99.500 tetap.
