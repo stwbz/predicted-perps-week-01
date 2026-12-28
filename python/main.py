@@ -1,8 +1,8 @@
-"""Aggressive symmetric momentum perps bot for predicted-perps-week-01 (Python 3.13, stdlib only).
+"""Cooldown-gated symmetric momentum perps bot for predicted-perps-week-01 (Python 3.13, stdlib only).
 
 Runs on your own machine during the seven-day race, tagging every race order
-mf1.<commit8>.<n>: MA4/MA12 signal at 0.2% either way, 15% of equity per
-symbol, take profit +1.0% and stop loss -0.5% per position, flat below
+mf1.<commit8>.<n>: MA4/MA12 signal at 0.2% either way gated by the MA12/MA24 long trend,
+5% of equity per symbol, 45-minute flip cooldown per symbol, take profit +1.0% and stop loss -0.5% per position, flat below
 99,500 equity. The Node bot in node/bot.mjs mirrors these defaults exactly.
 
 Uses real predicted.gg OpenAPI endpoints only: GET /v1/account, GET /v1/positions,
@@ -20,7 +20,7 @@ Optional environment variables:
   REFERENCE_PRICES                 JSON map or "SYM=PRICE,..." caller-supplied prices
   REFERENCE_PRICE                  Single-symbol fallback reference price
   POLL_INTERVAL_SEC                Seconds between strategy ticks (default "60": 12 prices take 11 minutes)
-  MAX_POSITION_FRAC                Max equity fraction per symbol (default "0.15": 15% of equity per symbol)
+  MAX_POSITION_FRAC                Max equity fraction per symbol (default "0.05": 5% of equity per symbol)
   ONCE                             Set to "1" to run one cycle and exit
 """
 
@@ -64,8 +64,17 @@ TAKE_PROFIT_FRAC = 0.01
 STOP_LOSS_FRAC = 0.005
 # Equity floor: below 99,500 every target goes flat (about -0.5% from 100,000).
 EQUITY_FLOOR = 99500.0
-# Default position cap: 5% of equity per symbol.
-DEFAULT_MAX_POSITION_FRAC = 0.15
+# v14 anti-churn: after any order on a symbol, no new entry/flip for 45
+# minutes (TP/SL and equity-floor exits exempt). Hysteresis: entering from
+# flat needs MA4/MA12 beyond 0.2%; reversing an open position needs the
+# opposite diff beyond 0.4%, so noise around the entry threshold cannot flip.
+FLIP_COOLDOWN_SEC = 45 * 60
+EXIT_SIGNAL_THRESHOLD = 0.004
+# Price reads are queued one coin at a time with this minimum spacing, and
+# 429/truncated reads retry with bounded backoff. Order placement never retries.
+PRICE_QUEUE_SPACING_SEC = 0.35
+# Default position cap: 5% of equity per symbol (v14, back from 15%).
+DEFAULT_MAX_POSITION_FRAC = 0.05
 
 
 def required_env(*names: str) -> str:
@@ -160,26 +169,29 @@ def parse_reference_prices() -> dict[str, float]:
     return out
 
 
-def compute_signal(closes: list[float]) -> int | None:
-    """MA4/MA12 momentum with a symmetric 0.2% threshold, no long-trend gate.
+def compute_signal(closes: list[float]) -> tuple[int, float] | None:
+    """MA4/MA12 momentum gated by the MA12/MA24 long trend (v14).
 
-    v11 dropped the MA12/MA24 filter: it kept the book flat through most
-    moves, so entries now need only MA4 more than 0.2% from MA12, long above
-    and short below, after 12 samples. Risk is bounded instead by the 15%
-    per-symbol cap, per-position TP +1.0% / SL -0.5%, and the equity floor.
+    The 28 Dec audit showed the ungated 0.2% signal flipping on noise and
+    fees eating 95% of the loss, so the long-trend gate dropped in v11 is
+    back: long needs MA4 >0.2% above MA12 AND MA12 >0.2% above MA24, short
+    mirrored, after 24 samples. Returns (signal, ma_diff) so the caller can
+    apply flip hysteresis with the wider 0.4% exit threshold.
     """
-    if len(closes) < 12:
+    if len(closes) < LONG_TREND_SLOW:
         return None
     fast = sum(closes[-4:]) / 4.0
     slow = sum(closes[-12:]) / 12.0
-    if slow <= 0.0:
-        return 0
+    trend = sum(closes[-LONG_TREND_SLOW:]) / LONG_TREND_SLOW
+    if slow <= 0.0 or trend <= 0.0:
+        return 0, 0.0
     diff = (fast - slow) / slow
-    if diff > SIGNAL_THRESHOLD:
-        return 1
-    if diff < -SIGNAL_THRESHOLD:
-        return -1
-    return 0
+    trend_diff = (slow - trend) / trend
+    if diff > SIGNAL_THRESHOLD and trend_diff > LONG_TREND_THRESHOLD:
+        return 1, diff
+    if diff < -SIGNAL_THRESHOLD and trend_diff < -LONG_TREND_THRESHOLD:
+        return -1, diff
+    return 0, diff
 
 
 def exit_triggered(qty: float, entry_price: float | None, price: float) -> bool:
@@ -221,6 +233,8 @@ class BotState:
     # Entry price recorded when this bot opened/added; TP/SL measure from it.
     entry_prices: dict[str, float] = field(default_factory=dict)
     poll_sec: int = 60
+    last_order_at: dict[str, float] = field(default_factory=dict)
+    feed_failed: bool = False
 
 
 def own_price(state: BotState, symbol: str) -> float | None:
@@ -243,7 +257,9 @@ def fetch_public_prices(symbols: list[str]) -> dict[str, float]:
     A coin that fails on its own is skipped, the rest still price.
     """
     prices: dict[str, float] = {}
-    for symbol in symbols:
+    for idx, symbol in enumerate(symbols):
+        if idx:
+            time.sleep(PRICE_QUEUE_SPACING_SEC)  # rate-limit queue: one coin at a time
         coin, _, venue = symbol.partition("-PERP.")
         if venue != "HYPERLIQUID" or not coin:
             continue
@@ -277,12 +293,16 @@ def run_step(state: BotState) -> None:
 
     symbols = state.symbols
     public_prices: dict[str, float] | None = None
+    state.feed_failed = False
     if state.use_public_prices:
         try:
             public_prices = fetch_public_prices(symbols)
+            if len(public_prices) < len(symbols):
+                state.feed_failed = True  # partial feed: freeze new entries
         except Exception as exc:
+            state.feed_failed = True
             ts = datetime.now(timezone.utc).isoformat()
-            print(f"[{ts}] price source failed, cycle skipped: {exc}", file=sys.stderr)
+            print(f"[{ts}] price source failed, entries frozen: {exc}", file=sys.stderr)
             return
 
     for symbol in symbols:
@@ -299,12 +319,12 @@ def run_step(state: BotState) -> None:
             continue
 
         buf = state.history.setdefault(symbol, deque(maxlen=64))
-        # After three missed cycles the earlier prices are stale: the 12 are gathered again.
-        if time.time() - state.priced_at.get(symbol, 0.0) > 4 * state.poll_sec:
-            buf.clear()
+        # Failed ticks never touch the buffer: only successful prices append,
+        # so a feed outage cannot reset the MA history (v14).
         state.priced_at[symbol] = time.time()
         buf.append(price)
-        signal = compute_signal(list(buf))
+        sig = compute_signal(list(buf))
+        signal, ma_diff = sig if sig is not None else (None, 0.0)
         if equity < EQUITY_FLOOR:
             signal = 0  # di bawah lantai 99.500: semua target flat
         # A position this bot did not open (e.g. after a restart) gets the
@@ -316,6 +336,19 @@ def run_step(state: BotState) -> None:
             signal = 0  # target untung +1,0% / stop rugi -0,5% tercapai: tutup
         if signal is None:
             continue  # Just started: hold what is open until there is a signal.
+        # Hysteresis: reversing an open position needs the opposite diff
+        # beyond 0.4%; inside that band hold the current direction.
+        if pos.qty != 0.0 and signal != 0 and (pos.qty > 0.0) != (signal > 0) and abs(ma_diff) <= EXIT_SIGNAL_THRESHOLD and not force_flat and equity >= EQUITY_FLOOR:
+            continue
+        # Cooldown: no new entry/flip within 45 minutes of the last order on
+        # this symbol; TP/SL and floor exits (signal 0 via force) still pass.
+        cooling = time.time() - state.last_order_at.get(symbol, 0.0) < FLIP_COOLDOWN_SEC
+        if cooling and signal != 0 and not force_flat:
+            continue
+        # Feed freeze: a failed/partial price feed blocks new exposure;
+        # reductions and exits on priced symbols still run.
+        if state.feed_failed and signal != 0 and abs(equity * state.max_pos_frac * signal) > abs(pos.qty * price) and not force_flat:
+            continue
 
         unit_value = price * UNIT_MULTIPLIER
         current_value = pos.qty * unit_value
@@ -363,6 +396,7 @@ def run_step(state: BotState) -> None:
             ts = datetime.now(timezone.utc).isoformat()
             print(f"[{ts}] {symbol} order refused: {exc}", file=sys.stderr)
             continue
+        state.last_order_at[symbol] = time.time()
         if target_notional == 0.0:
             state.entry_prices.pop(symbol, None)
         elif (pos.qty == 0.0) or (pos.qty * target_notional > 0.0 and abs(target_notional) > abs(current_value)):
