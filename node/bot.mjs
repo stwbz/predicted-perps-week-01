@@ -1,7 +1,7 @@
-// Aggressive symmetric momentum perps bot for predicted-perps-week-01 (Node 22+, stdlib only).
+// Cooldown-gated symmetric momentum perps bot for predicted-perps-week-01 (Node 22+, stdlib only).
 // Runs on your own machine during the seven-day race, tagging every race order
-// mf1.<commit8>.<n>: MA4/MA12 signal at 0.2% either way, 15% of equity per
-// symbol, take profit +1.0% and stop loss -0.5% per position, flat below
+// mf1.<commit8>.<n>: MA4/MA12 signal at 0.2% either way gated by the MA12/MA24 long trend,
+// 5% of equity per symbol, 45-minute flip cooldown per symbol, take profit +1.0% and stop loss -0.5% per position, flat below
 // 99,500 equity. The Python bot in python/main.py mirrors these defaults.
 //
 // Uses real predicted.gg OpenAPI endpoints only: GET /v1/account, GET /v1/positions,
@@ -19,7 +19,7 @@
 //   REFERENCE_PRICES                 JSON map or "SYM=PRICE,..." caller-supplied prices
 //   REFERENCE_PRICE                  Single-symbol fallback reference price
 //   POLL_INTERVAL_SEC                Seconds between strategy ticks (default "60": 12 prices take 11 minutes)
-//   MAX_POSITION_FRAC                Max equity fraction per symbol (default "0.15": 15% of equity per symbol)
+//   MAX_POSITION_FRAC                Max equity fraction per symbol (default "0.05": 5% of equity per symbol)
 //   ONCE                             Set to "1" to run a single evaluation cycle and exit
 
 import { resolve } from 'node:path';
@@ -46,8 +46,14 @@ const TAKE_PROFIT_FRAC = 0.01;
 const STOP_LOSS_FRAC = 0.005;
 // Equity floor: below 99,500 every target goes flat (about -0.5% from 100,000).
 const EQUITY_FLOOR = 99500;
-// Default position cap: 5% of equity per symbol.
-const DEFAULT_MAX_POSITION_FRAC = 0.15;
+// v14 anti-churn: 45-minute flip cooldown per symbol (TP/SL/floor exits
+// exempt); hysteresis exit threshold 0.4% vs 0.2% entry. Price reads queued
+// one coin at a time; 429/truncated reads bounded backoff, orders never retry.
+const FLIP_COOLDOWN_SEC = 45 * 60;
+const EXIT_SIGNAL_THRESHOLD = 0.004;
+const PRICE_QUEUE_SPACING_MS = 350;
+// Default position cap: 5% of equity per symbol (v14, back from 15%).
+const DEFAULT_MAX_POSITION_FRAC = 0.05;
 
 function requiredEnv(names) {
   for (const name of names) {
@@ -80,15 +86,22 @@ async function fetchJson(url, init = {}) {
   // Small payloads, no gzip; 429 from the public price source backs off.
   let last;
   for (let attempt = 0; attempt < 5; attempt++) {
-    const res = await fetch(url, {
-      ...init,
-      headers: { accept: 'application/json', 'content-type': 'application/json' },
-      signal: AbortSignal.timeout(15_000),
-    });
-    if (res.ok) return res.json();
-    last = new Error(`HTTP ${res.status} from ${new URL(url).host}`);
-    if (res.status !== 429) throw last;
-    await new Promise((r) => setTimeout(r, 2000 * (attempt + 1)));
+    try {
+      const res = await fetch(url, {
+        ...init,
+        headers: { accept: 'application/json', 'content-type': 'application/json' },
+        signal: AbortSignal.timeout(15_000),
+      });
+      if (res.ok) return await res.json();
+      last = new Error(`HTTP ${res.status} from ${new URL(url).host}`);
+      if (res.status !== 429) throw last;
+      const retryAfter = Number(res.headers.get('retry-after')) || 0;
+      await new Promise((r) => setTimeout(r, Math.max(retryAfter * 1000, 2000 * (attempt + 1))));
+    } catch (err) {
+      if (err.message?.startsWith('HTTP ') && !err.message.startsWith('HTTP 429')) throw err;
+      last = err; // truncated/network read: bounded backoff, reads only
+      await new Promise((r) => setTimeout(r, 1000 * (attempt + 1)));
+    }
   }
   throw last;
 }
@@ -126,7 +139,8 @@ async function ownPrice(state, symbol) {
 /** Public prices from Hyperliquid l2Book, one small payload per coin; a coin that fails alone is skipped. */
 async function fetchPublicPrices(symbols) {
   const prices = new Map();
-  for (const symbol of symbols) {
+  for (const [idx, symbol] of symbols.entries()) {
+    if (idx) await new Promise((r) => setTimeout(r, PRICE_QUEUE_SPACING_MS));
     const coin = symbol.match(/^(.+)-PERP\.HYPERLIQUID$/)?.[1];
     if (!coin) continue;
     try {
@@ -146,16 +160,19 @@ async function fetchPublicPrices(symbols) {
  * the long trend's direction.
  */
 function computeSignal(closes) {
-  // v11: MA12/MA24 long-trend gate dropped; MA4/MA12 0.2% symmetric only.
-  if (closes.length < 12) return null;
+  // v14: MA12/MA24 long-trend gate restored after the 28 Dec churn audit;
+  // returns [signal, maDiff] for flip hysteresis. Null until 24 prices.
+  if (closes.length < LONG_TREND_SLOW) return null;
   const mean = (xs) => xs.reduce((a, b) => a + b, 0) / xs.length;
   const fast = mean(closes.slice(-4));
   const slow = mean(closes.slice(-12));
-  if (slow <= 0) return 0;
+  const trend = mean(closes.slice(-LONG_TREND_SLOW));
+  if (slow <= 0 || trend <= 0) return [0, 0];
   const diff = (fast - slow) / slow;
-  if (diff > SIGNAL_THRESHOLD) return 1;
-  if (diff < -SIGNAL_THRESHOLD) return -1;
-  return 0;
+  const trendDiff = (slow - trend) / trend;
+  if (diff > SIGNAL_THRESHOLD && trendDiff > LONG_TREND_THRESHOLD) return [1, diff];
+  if (diff < -SIGNAL_THRESHOLD && trendDiff < -LONG_TREND_THRESHOLD) return [-1, diff];
+  return [0, diff];
 }
 
 /** True when an open position hits its take-profit (+1.0%) or stop-loss (-0.5%). */
@@ -193,11 +210,14 @@ async function step(state) {
 
   const { symbols } = state;
   let publicPrices = null;
+  state.feedFailed = false;
   if (state.usePublicPrices) {
     try {
       publicPrices = await fetchPublicPrices(symbols);
+      if (publicPrices.size < symbols.length) state.feedFailed = true;
     } catch (err) {
-      console.error(`[${new Date().toISOString()}] price source failed, cycle skipped: ${err.message}`);
+      state.feedFailed = true;
+      console.error(`[${new Date().toISOString()}] price source failed, entries frozen: ${err.message}`);
       return;
     }
   }
@@ -216,14 +236,16 @@ async function step(state) {
       continue;
     }
 
-    // After three missed cycles the earlier prices are stale: the 12 are gathered again.
+    // Failed ticks never touch the buffer (v14): only successful prices append.
     const last = state.history.get(symbol);
-    const hist = last && Date.now() - last.at <= 4 * state.pollSec * 1000 ? last.prices : [];
+    const hist = last ? last.prices : [];
     hist.push(price);
     if (hist.length > 64) hist.shift();
     state.history.set(symbol, { at: Date.now(), prices: hist });
 
-    let signal = computeSignal(hist);
+    const sig = computeSignal(hist);
+    let signal = sig ? sig[0] : null;
+    const maDiff = sig ? sig[1] : 0;
     if (equity < EQUITY_FLOOR) signal = 0; // di bawah lantai 99.500: semua target flat
     // A position this bot did not open (e.g. after a restart) gets the first
     // price seen as its reference, so TP/SL still bound it.
@@ -231,6 +253,9 @@ async function step(state) {
     const forceFlat = exitTriggered(pos.qty, state.entryPrices.get(symbol), price);
     if (forceFlat) signal = 0; // target untung +1,0% / stop rugi -0,5% tercapai: tutup
     if (signal === null) continue; // Just started: hold what is open until there is a signal.
+    if (pos.qty !== 0 && signal !== 0 && (pos.qty > 0) !== (signal > 0) && Math.abs(maDiff) <= EXIT_SIGNAL_THRESHOLD && !forceFlat && equity >= EQUITY_FLOOR) continue;
+    if (Date.now() - (state.lastOrderAt.get(symbol) ?? 0) < FLIP_COOLDOWN_SEC * 1000 && signal !== 0 && !forceFlat) continue;
+    if (state.feedFailed && signal !== 0 && Math.abs(equity * state.maxPosFrac * signal) > Math.abs(pos.qty * price) && !forceFlat) continue;
     const unitValue = price * UNIT_MULTIPLIER;
     const currentValue = pos.qty * unitValue;
     const targetNotional = equity * state.maxPosFrac * signal; // long/short simetris, 0 = flat
@@ -275,6 +300,7 @@ async function step(state) {
       console.error(`[${new Date().toISOString()}] ${symbol} order refused: ${err.message}`);
       continue;
     }
+    state.lastOrderAt.set(symbol, Date.now());
     if (targetNotional === 0) state.entryPrices.delete(symbol);
     else if (pos.qty === 0 || (pos.qty * targetNotional > 0 && Math.abs(targetNotional) > Math.abs(currentValue))) {
       state.entryPrices.set(symbol, price); // opened or added: TP/SL from here
@@ -323,6 +349,8 @@ async function main() {
     history: new Map(),
     // Entry price recorded when this bot opened/added; TP/SL measure from it.
     entryPrices: new Map(),
+    lastOrderAt: new Map(),
+    feedFailed: false,
   };
   console.log(`Starting predicted-perps-week-01 bot (asset_class=${ASSET_CLASS}, tif=${TIME_IN_FORCE}, symbols=${symbols.join(',')}, commit8=${commit8}, maxPosFrac=${maxPosFrac})`);
 
